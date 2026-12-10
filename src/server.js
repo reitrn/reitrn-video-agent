@@ -1,4 +1,5 @@
 const https = require('https')
+const http = require('http')
 const fs = require('fs')
 const path = require('path')
 const busboy = require('busboy')
@@ -6,11 +7,28 @@ const { getConfig } = require('./config')
 const { log } = require('./logger')
 
 const PORT = 3011
+// Cert-free loopback port (v1.0.6). The bundled TLS cert expires (it did on
+// 19 Aug 2026 and every browser silently refused 3011 from then on, stranding
+// videos in IndexedDB). http://127.0.0.1 is a secure-context exception browsers
+// allow from the HTTPS hub page, and a loopback-only bind keeps it off the LAN.
+const HTTP_PORT = 3012
 
 // Certs bundled with the video agent installer — self-contained, no print agent dependency
 const CERT_DIR = path.join(__dirname, '..', 'assets')
 
 function startServer() {
+  // Loopback HTTP — always started, never depends on a certificate.
+  const plain = http.createServer(handleRequest)
+  plain.listen(HTTP_PORT, '127.0.0.1', () => {
+    log(`Local server listening on http://127.0.0.1:${HTTP_PORT}`)
+  })
+  plain.on('error', err => {
+    log(`Local HTTP server error: ${err.message}`)
+  })
+
+  // HTTPS on 3011 kept for stations whose browser still talks to it (a valid
+  // or exception-granted cert). If the cert can't load, the HTTP listener
+  // above still serves everything.
   let tls
   try {
     tls = {
@@ -18,8 +36,8 @@ function startServer() {
       key: fs.readFileSync(path.join(CERT_DIR, 'key.pem'))
     }
   } catch (err) {
-    log(`WARNING: Could not load TLS cert (${err.message})`)
-    return
+    log(`WARNING: Could not load TLS cert (${err.message}) — HTTP-only mode`)
+    return plain
   }
 
   const server = https.createServer(tls, handleRequest)
@@ -41,6 +59,9 @@ function handleRequest(req, res) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
 
   if (req.method === 'OPTIONS') {
+    // Chrome Private Network Access preflight: a public site calling a local
+    // address must be answered with this header or the request is blocked.
+    res.setHeader('Access-Control-Allow-Private-Network', 'true')
     res.writeHead(204)
     res.end()
     return
